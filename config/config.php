@@ -7,7 +7,20 @@
 
 // Webhook Midtrans (api/notification.php) mendefinisikan NO_SESSION
 // agar request server-ke-server tidak membuat file session sia-sia.
-if (!defined('NO_SESSION') && session_status() === PHP_SESSION_NONE) session_start();
+if (!defined('NO_SESSION') && session_status() === PHP_SESSION_NONE) {
+    $sessionDir = sys_get_temp_dir();
+    if (!empty($sessionDir) && is_writable($sessionDir)) {
+        session_save_path($sessionDir);
+    }
+    ini_set('session.gc_maxlifetime', 86400);
+    session_set_cookie_params([
+        'lifetime' => 86400,
+        'path'     => '/',
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+    session_start();
+}
 
 // Otomatis deteksi nama folder proyek di localhost dan '' (root) di Wasmer
 $rootDir = str_replace('\\', '/', realpath(__DIR__ . '/..'));
