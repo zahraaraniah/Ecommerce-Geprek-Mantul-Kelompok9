@@ -1,55 +1,66 @@
 <?php
-/**
- * =====================================================================
- * FILE INI: WEBHOOK NOTIFIKASI MIDTRANS (Payment Notification URL)
- * =====================================================================
- * Daftarkan URL file ini di dashboard Midtrans:
- *   Settings -> Configuration -> Payment Notification URL
- *   contoh: https://domain-anda.com/geprek-mantul-erp/api/notification.php
- *
- * Catatan:
- *  - Harus bisa diakses publik (bukan localhost). Untuk pengujian lokal
- *    gunakan tunnel seperti ngrok / cloudflared.
- *  - File ini TIDAK memakai login/session karena dipanggil server Midtrans.
- *  - Keamanan: setiap notifikasi diverifikasi lewat signature_key.
- */
-define('NO_SESSION', true);
-require_once __DIR__ . '/../config/config.php';
+require_once __DIR__ . '/config/config.php';
 
-header('Content-Type: application/json; charset=utf-8');
+$rawBody = file_get_contents('php://input');
+$notif = json_decode($rawBody, true);
 
-function balas(int $kode, bool $ok, string $pesan): void
-{
-    http_response_code($kode);
-    echo json_encode(['ok' => $ok, 'message' => $pesan]);
+if (!$notif || empty($notif['order_id'])) {
+    http_response_code(200);
+    echo json_encode(['status' => 'ok', 'note' => 'empty payload']);
     exit;
 }
 
-if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
-    balas(405, false, 'Method not allowed. Gunakan HTTP POST.');
-}
+$orderId           = $notif['order_id'];
+$statusCode        = $notif['status_code'] ?? '';
+$grossAmount       = $notif['gross_amount'] ?? '';
+$signatureKey      = $notif['signature_key'] ?? '';
+$transactionStatus = $notif['transaction_status'] ?? '';
+$fraudStatus       = $notif['fraud_status'] ?? '';
 
-$raw = file_get_contents('php://input');
-$payload = json_decode($raw, true);
-
-if (!is_array($payload)) {
-    balas(400, false, 'Body bukan JSON yang valid.');
-}
-
-foreach (['order_id', 'status_code', 'gross_amount', 'signature_key', 'transaction_status'] as $wajib) {
-    if (!isset($payload[$wajib]) || !is_scalar($payload[$wajib])) {
-        balas(400, false, "Field $wajib tidak ada.");
+if (defined('MIDTRANS_SERVER_KEY') && MIDTRANS_SERVER_KEY !== '') {
+    $expectedSignature = hash('sha512', $orderId . $statusCode . $grossAmount . MIDTRANS_SERVER_KEY);
+    if (!hash_equals($expectedSignature, $signatureKey)) {
+        http_response_code(200);
+        echo json_encode(['status' => 'ignored', 'reason' => 'signature mismatch']);
+        exit;
     }
 }
 
-// Verifikasi Signature Key: SHA512(order_id + status_code + gross_amount + ServerKey)
-if (!midtrans_verify_signature($payload)) {
-    error_log('[MIDTRANS] Signature tidak valid untuk order_id ' . $payload['order_id']
-        . ' dari IP ' . ($_SERVER['REMOTE_ADDR'] ?? '-'));
-    balas(403, false, 'Signature tidak valid.');
+$stmt = $pdo->prepare("SELECT * FROM pesanan WHERE order_id_midtrans = ? OR no_pesanan = ? LIMIT 1");
+$stmt->execute([$orderId, $orderId]);
+$pesanan = $stmt->fetch();
+
+if (!$pesanan && preg_match('/^(ORD-[0-9]+-[A-Z0-9]+)/i', $orderId, $m)) {
+    $stmt = $pdo->prepare("SELECT * FROM pesanan WHERE no_pesanan = ? LIMIT 1");
+    $stmt->execute([$m[1]]);
+    $pesanan = $stmt->fetch();
 }
 
-// Perbarui pesanan (lunas / dibatalkan / kedaluwarsa + kembalikan stok jika perlu)
-$hasil = midtrans_apply_status($pdo, (string) $payload['order_id'], $payload);
+if (!$pesanan) {
+    http_response_code(200);
+    echo json_encode(['status' => 'ok', 'note' => 'test or unknown order']);
+    exit;
+}
 
-balas($hasil['http'], $hasil['ok'], $hasil['message']);
+$isLunas = ($transactionStatus === 'settlement')
+    || ($transactionStatus === 'capture' && ($fraudStatus === 'accept' || $fraudStatus === ''));
+
+if ($isLunas) {
+    $upd = $pdo->prepare("
+        UPDATE pesanan
+        SET status_pembayaran = 'lunas',
+            status_pesanan = CASE
+                WHEN status_pesanan IN ('menunggu_pembayaran', 'pending', '') OR status_pesanan IS NULL
+                THEN 'diproses'
+                ELSE status_pesanan
+            END
+        WHERE id = ?
+    ");
+    $upd->execute([$pesanan['id']]);
+} elseif (in_array($transactionStatus, ['expire', 'cancel', 'deny'], true)) {
+    $upd = $pdo->prepare("UPDATE pesanan SET status_pembayaran = 'gagal' WHERE id = ? AND status_pembayaran = 'pending'");
+    $upd->execute([$pesanan['id']]);
+}
+
+http_response_code(200);
+echo json_encode(['status' => 'ok']);
