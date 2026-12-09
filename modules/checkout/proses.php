@@ -3,10 +3,9 @@
  * =====================================================================
  * FILE INI: PROSES CHECKOUT (BAGIAN PALING PENTING - INTI ERP)
  * =====================================================================
- * Mendukung 3 metode pembayaran:
- *   - online        : Midtrans Snap (QRIS & Virtual Account/Bank)
- *   - transfer_bank : transfer manual
- *   - COD           : bayar di tempat
+ * Mendukung 2 metode pembayaran:
+ *   - online : Midtrans Snap (QRIS & Virtual Account/Bank)
+ *   - COD    : bayar di tempat
  */
 require_once __DIR__ . '/../../config/config.php';
 require_login();
@@ -29,8 +28,6 @@ try {
     error_log('[MIDTRANS] expire_stale_orders gagal: ' . $e->getMessage());
 }
 
-// $pengguna_id = $_SESSION['pengguna_id'];
-
 $stmt = $pdo->prepare("SELECT c.*, p.nama_produk, p.harga_jual, p.harga_beli, p.stok
     FROM keranjang c JOIN produk p ON c.produk_id = p.id WHERE c.pengguna_id = ?");
 $stmt->execute([$pengguna_id]);
@@ -48,15 +45,27 @@ foreach ($items as $it) {
     }
 }
 
-// Validasi metode pembayaran (whitelist)
-$metode = $_POST['metode_pembayaran'] ?? 'transfer_bank';
-if (!in_array($metode, ['online', 'transfer_bank', 'COD'], true)) {
-    $metode = 'transfer_bank';
+// Validasi metode pembayaran (whitelist): hanya online dan COD
+$metode = $_POST['metode_pembayaran'] ?? 'online';
+if (!in_array($metode, ['online', 'COD'], true)) {
+    $metode = 'online';
 }
 $isOnline = ($metode === 'online');
 
+// Tentukan status awal pesanan & pembayaran
+// Sesuaikan nilai 'diproses' / 'sedang_diproses' jika di riwayat/admin memakai istilah lain
+if ($metode === 'COD') {
+    $statusPesanan    = 'diproses';
+    $statusPembayaran = 'cod';
+} else {
+    $statusPesanan    = 'menunggu_pembayaran';
+    $statusPembayaran = 'belum_lunas';
+}
+
 $subtotal = 0;
-foreach ($items as $it) $subtotal += $it['harga_jual'] * $it['kuantitas'];
+foreach ($items as $it) {
+    $subtotal += $it['harga_jual'] * $it['kuantitas'];
+}
 
 // Validasi ulang kode promo di server (jangan percaya potongan dari sisi klien)
 $kodePromo = trim($_POST['kode_promo'] ?? '');
@@ -85,37 +94,20 @@ $user = $stmtUser->fetch();
 // order_id Midtrans dibuat unik di setiap percobaan checkout
 $orderIdMidtrans = $isOnline ? midtrans_make_order_id($noPesanan) : null;
 
-// // Ambil dan validasi metode pembayaran
-// $metodePembayaran = $_POST['metode_pembayaran'] ?? '';
-
-// if (!in_array($metodePembayaran, ['transfer_bank', 'COD'], true)) {
-//     set_flash('danger', 'Metode pembayaran tidak valid.');
-//     redirect(BASE_URL . '/modules/cart/index.php');
-// }
-
-// // Tentukan status berdasarkan metode pembayaran
-// if ($metodePembayaran === 'COD') {
-//     $statusPesanan = 'diproses';
-// } else {
-//     $statusPesanan = 'menunggu_pembayaran';
-// }
-
-// $statusPembayaran = 'belum_lunas';
-
-
 try {
     $pdo->beginTransaction();
 
     // 1) Simpan header pesanan
-    
-$stmtPesanan = $pdo->prepare("INSERT INTO pesanan
+    // Catatan: pastikan kolom status_pembayaran & status_pesanan ada di tabel pesanan,
+    // atau hapus kedua kolom tersebut dari query jika di skema tabelmu belum ada.
+    $stmtPesanan = $pdo->prepare("INSERT INTO pesanan
         (no_pesanan, pengguna_id, total_belanja, kode_promo, potongan_promo, ongkir, total_bayar,
-         metode_pembayaran, status_midtrans, order_id_midtrans,
+         metode_pembayaran, status_pembayaran, status_pesanan, status_midtrans, order_id_midtrans,
          nama_penerima, no_telp_penerima, alamat_pengiriman, catatan)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     $stmtPesanan->execute([
         $noPesanan, $pengguna_id, $subtotal, $kodePromo, $potongan, $ongkir, $totalBayar,
-        $metode, ($isOnline ? 'pending' : null), $orderIdMidtrans,
+        $metode, $statusPembayaran, $statusPesanan, ($isOnline ? 'pending' : null), $orderIdMidtrans,
         clean($_POST['nama_penerima']), clean($_POST['no_telp_penerima']),
         clean($_POST['alamat_pengiriman']), clean($_POST['catatan'] ?? '')
     ]);
@@ -125,7 +117,6 @@ $stmtPesanan = $pdo->prepare("INSERT INTO pesanan
     $stmtDetail = $pdo->prepare("INSERT INTO detail_pesanan
         (pesanan_id, produk_id, kuantitas, harga_satuan, hpp_satuan, subtotal) VALUES (?,?,?,?,?,?)");
 
-    // $stmtUpdateStok = $pdo->prepare("UPDATE produk SET stok = stok - ? WHERE id = ?");
     // Guard "AND stok >= ?" mencegah stok menjadi minus jika ada 2 checkout bersamaan
     $stmtUpdateStok = $pdo->prepare("UPDATE produk SET stok = stok - ? WHERE id = ? AND stok >= ?");
 
@@ -149,7 +140,9 @@ $stmtPesanan = $pdo->prepare("INSERT INTO pesanan
         }
 
         // 4) Catat mutasi stok (audit trail ERP)
-        $keterangan = $isOnline ? 'Penjualan online (menunggu pembayaran Midtrans)' : 'Penjualan online melalui checkout';
+        $keterangan = $isOnline
+            ? 'Penjualan online (menunggu pembayaran Midtrans)'
+            : 'Penjualan online COD (sedang diproses)';
         $stmtMutasi->execute([
             $it['produk_id'], $it['kuantitas'], $stokSebelum, $stokSesudah,
             $noPesanan, $keterangan, $pengguna_id
@@ -157,8 +150,7 @@ $stmtPesanan = $pdo->prepare("INSERT INTO pesanan
     }
 
     // 5) Khusus metode online: buat Snap Token di Midtrans & simpan ke database.
-    //    Jika Midtrans gagal, exception dilempar dan SEMUA langkah di atas di-rollback
-    //    (pesanan tidak jadi dibuat, stok tidak berkurang, keranjang tetap utuh).
+    //    Jika Midtrans gagal, exception dilempar dan SEMUA langkah di atas di-rollback.
     if ($isOnline) {
         $itemsMidtrans = [];
         foreach ($items as $it) {
@@ -201,17 +193,17 @@ $stmtPesanan = $pdo->prepare("INSERT INTO pesanan
             ->execute([$snap['token'], $pesanan_id]);
     }
 
-    // 5) Kosongkan keranjang
+    // 6) Kosongkan keranjang setelah seluruh proses di atas sukses
     $pdo->prepare("DELETE FROM keranjang WHERE pengguna_id = ?")->execute([$pengguna_id]);
 
     $pdo->commit();
-    
-if ($isOnline) {
+
+    if ($isOnline) {
         // Arahkan ke halaman pembayaran (popup Snap)
         redirect(BASE_URL . '/modules/checkout/bayar.php?id=' . $pesanan_id);
     }
 
-    set_flash('success', "Pesanan berhasil dibuat dengan nomor $noPesanan. Silakan lakukan pembayaran sesuai metode yang dipilih.");
+    set_flash('success', "Pesanan COD berhasil dibuat dengan nomor $noPesanan dan sedang diproses.");
     redirect(BASE_URL . '/modules/akun/riwayat_pesanan.php');
 
 } catch (MidtransException $e) {
@@ -220,8 +212,6 @@ if ($isOnline) {
     }
     error_log('[MIDTRANS] Gagal membuat Snap Token: ' . $e->getMessage());
     if ($debug) {
-        // Contoh isi: "MIDTRANS_SERVER_KEY belum diisi...", "cURL #60: SSL certificate problem...",
-        // "Midtrans menolak permintaan (HTTP 401): ...", dst.
         set_flash('danger', '[DEBUG Midtrans] ' . $e->getMessage());
     } else {
         set_flash('danger', 'Gagal membuat transaksi pembayaran online. Silakan coba lagi beberapa saat atau pilih metode pembayaran lain.');
@@ -229,8 +219,6 @@ if ($isOnline) {
     redirect(BASE_URL . '/modules/checkout/index.php');
 
 } catch (Throwable $e) {
-    // Throwable menangkap Exception DAN Error PHP (mis. fungsi mb_substr tidak ada,
-    // TypeError, dsb.) yang tidak tertangkap oleh catch (Exception).
     if ($pdo->inTransaction()) {
         $pdo->rollBack();
     }

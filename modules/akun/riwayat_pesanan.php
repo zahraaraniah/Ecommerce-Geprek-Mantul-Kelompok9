@@ -5,6 +5,26 @@ $pageTitle = "Pesanan Saya";
 
 $penggunaId = $_SESSION['pengguna_id'];
 
+// Aksi pembeli konfirmasi pesanan diterima (tahap 3 -> tahap 4)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['konfirmasi_diterima'])) {
+    $terimaId = (int) ($_POST['pesanan_id'] ?? 0);
+    if ($terimaId > 0) {
+        $stmtCek = $pdo->prepare("SELECT id, metode_pembayaran, status_pesanan FROM pesanan WHERE id = ? AND pengguna_id = ?");
+        $stmtCek->execute([$terimaId, $penggunaId]);
+        $rowCek = $stmtCek->fetch();
+
+        if ($rowCek && $rowCek['status_pesanan'] === 'dikirim') {
+            if ($rowCek['metode_pembayaran'] === 'COD') {
+                $stmtSelesai = $pdo->prepare("UPDATE pesanan SET status_pesanan = 'selesai', status_pembayaran = 'lunas', waktu_bayar = COALESCE(waktu_bayar, NOW()) WHERE id = ? AND pengguna_id = ?");
+            } else {
+                $stmtSelesai = $pdo->prepare("UPDATE pesanan SET status_pesanan = 'selesai' WHERE id = ? AND pengguna_id = ?");
+            }
+            $stmtSelesai->execute([$terimaId, $penggunaId]);
+        }
+        redirect(BASE_URL . '/modules/akun/riwayat_pesanan.php?detail=' . $terimaId . '&diterima=1');
+    }
+}
+
 // Batalkan pesanan online milik pengguna ini yang sudah melewati batas waktu bayar
 // (stok dikembalikan otomatis)
 try {
@@ -16,6 +36,7 @@ try {
 $detailId = isset($_GET['detail']) ? (int) $_GET['detail'] : 0;
 $detailItems = [];
 $detailPesanan = null;
+$detailPengiriman = null;
 $notifBayar = null;
 
 if ($detailId > 0) {
@@ -37,6 +58,31 @@ if ($detailId > 0) {
         $stmt3->execute([$detailId]);
         $detailItems = $stmt3->fetchAll();
 
+        try {
+            $stmtKirim = $pdo->prepare("SELECT * FROM pengiriman WHERE pesanan_id = ?");
+            $stmtKirim->execute([$detailId]);
+            $detailPengiriman = $stmtKirim->fetch();
+        } catch (Throwable $e) {
+            $detailPengiriman = null;
+          }
+       try {
+            $stmtKirim = $pdo->prepare("SELECT * FROM pengiriman WHERE pesanan_id = ?");
+            $stmtKirim->execute([$detailId]);
+            $detailPengiriman = $stmtKirim->fetch();
+        } catch (Throwable $e) {
+            $detailPengiriman = null;
+        }
+
+        // Pesan setelah konfirmasi pesanan diterima
+        if (isset($_GET['diterima']) && $detailPesanan['status_pesanan'] === 'selesai') {
+            $notifBayar = ['success', 'Terima kasih! Pesanan telah dikonfirmasi selesai.'];
+        }
+
+        // Pesan setelah konfirmasi pesanan diterima
+        if (isset($_GET['diterima']) && $detailPesanan['status_pesanan'] === 'selesai') {
+            $notifBayar = ['success', 'Terima kasih! Pesanan telah dikonfirmasi selesai.'];
+        }
+
         // Pesan setelah kembali dari popup pembayaran (berdasarkan status di database)
         if (isset($_GET['bayar'])) {
             if ($detailPesanan['status_midtrans'] === 'settlement') {
@@ -51,6 +97,20 @@ if ($detailId > 0) {
 $stmt = $pdo->prepare("SELECT * FROM pesanan WHERE pengguna_id = ? ORDER BY dibuat_pada DESC");
 $stmt->execute([$penggunaId]);
 $pesananList = $stmt->fetchAll();
+
+// Sinkronkan juga daftar pesanan online yang masih pending
+$adaYangTerupdate = false;
+foreach ($pesananList as $pItem) {
+    if (midtrans_bisa_bayar($pItem)) {
+        if (midtrans_sync_order($pdo, $pItem) === 'updated') {
+            $adaYangTerupdate = true;
+        }
+    }
+}
+if ($adaYangTerupdate) {
+    $stmt->execute([$penggunaId]);
+    $pesananList = $stmt->fetchAll();
+}
 
 $urlBayar = BASE_URL . '/modules/checkout/bayar.php';
 
@@ -136,9 +196,44 @@ include __DIR__ . '/../../includes/header.php';
               <span class="progress-circle"> <?= $aktif ? '&#10003;' : $nomor ?> </span>
               <span><?= $namaLangkah ?></span>
             </div>
-            <?php endforeach; ?>
+          <?php endforeach; ?>
         </div>
       </div>
+
+      <?php if (in_array($status, ['dikirim', 'selesai'], true)): ?>
+        <?php
+          $namaKurir = $detailPengiriman['kurir'] ?? $detailPesanan['kurir'] ?? '';
+          $infoResi  = $detailPengiriman['nomor_resi'] ?? $detailPesanan['nomor_resi'] ?? '';
+          $tglKirim  = $detailPengiriman['tanggal_kirim'] ?? null;
+        ?>
+        <div class="detail-section" style="background:#fffaf5;border:1px solid #fed7aa;border-radius:12px;padding:16px;margin-top:16px;">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+            <div>
+              <span style="font-size:11px;font-weight:700;letter-spacing:0.05em;color:#9a3412;">PROFIL PENGANTAR</span>
+              <div style="font-size:16px;font-weight:700;color:#111827;margin-top:2px;">
+                <?= clean($namaKurir !== '' ? $namaKurir : 'Kurir Internal Geprek Mantul') ?>
+              </div>
+              <div style="font-size:13px;color:#4b5563;margin-top:2px;">
+                <?= $infoResi !== '' ? 'No. Resi / Kontak: ' . clean($infoResi) : 'Pengantaran Langsung Geprek Mantul' ?>
+                <?php if ($tglKirim): ?>
+                  &bull; Dikirim <?= date('d M Y, H:i', strtotime($tglKirim)) ?> WIB
+                <?php endif; ?>
+              </div>
+            </div>
+
+            <?php if ($status === 'dikirim'): ?>
+              <form method="POST" style="margin:0;">
+                <input type="hidden" name="pesanan_id" value="<?= (int) $detailPesanan['id'] ?>">
+                <button type="submit" name="konfirmasi_diterima" value="1"
+                        onclick="return confirm('Konfirmasi bahwa pesanan sudah Anda terima?')"
+                        style="padding:9px 16px;background:#dc2626;color:#fff;border:none;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;">
+                  Pesanan Diterima &rarr;
+                </button>
+              </form>
+            <?php endif; ?>
+          </div>
+        </div>
+      <?php endif; ?>
     <?php endif; ?>
 
     <div class="detail-section">
@@ -176,7 +271,7 @@ include __DIR__ . '/../../includes/header.php';
                 <span>Varian: <?= clean($it['varian']) ?></span>
               <?php endif; ?>
               <span>
-                <?= (int) $it['kuantitas'] ?> ×
+                <?= (int) $it['kuantitas'] ?> &times;
                 <?= rupiah($it['harga_satuan']) ?>
               </span>
             </div>
@@ -305,7 +400,7 @@ include __DIR__ . '/../../includes/header.php';
             <div>
               <span class="order-caption">NO. PESANAN</span>
               <h3><?= clean($p['no_pesanan']) ?></h3>
-            <p> <?= date('d M Y, H:i', strtotime($p['dibuat_pada'] ?? $p['tanggal_pesanan'])) ?> WIB </p>
+              <p> <?= date('d M Y, H:i', strtotime($p['dibuat_pada'] ?? $p['tanggal_pesanan'])) ?> WIB </p>
             </div>
             <span class="badge-status bg-<?= $color ?>">
               <?= $label ?>
@@ -321,7 +416,7 @@ include __DIR__ . '/../../includes/header.php';
 
               <small>
                 <?= strip_tags(midtrans_badge_pembayaran($p)) ?>
-                · <?= clean(midtrans_nama_metode($p['metode_pembayaran'])) ?>
+                &middot; <?= clean(midtrans_nama_metode($p['metode_pembayaran'])) ?>
               </small>
             </div>
 
@@ -336,5 +431,5 @@ include __DIR__ . '/../../includes/header.php';
       <?php endforeach; ?>
     </div>
   <?php endif; ?>
-  <?php endif; ?>
+<?php endif; ?>
 </div>
