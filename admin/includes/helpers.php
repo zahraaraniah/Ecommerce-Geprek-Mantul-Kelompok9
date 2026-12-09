@@ -126,3 +126,15 @@ function potong($s, $n) {
     if (function_exists('mb_strimwidth')) return mb_strimwidth($s, 0, $n, '…');
     return strlen($s) > $n ? substr($s, 0, $n - 1) . '…' : $s;
 }
+// Filter periode (dari - sampai) dari URL. Default: awal bulan ini sampai hari ini.
+function periode_get($hariMundur = null) {
+    $d = $_GET['dari'] ?? ($hariMundur ? date('Y-m-d', strtotime("-$hariMundur day")) : date('Y-m-01')); $s = $_GET['sampai'] ?? date('Y-m-d');
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $d)) $d = date('Y-m-01');
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $s)) $s = date('Y-m-d');
+    if ($d > $s) [$d, $s] = [$s, $d];
+    return [$d, $s];
+}
+function periode_form($dari, $sampai, $hidden = []) {
+    $h = ''; foreach ($hidden as $k => $v) $h .= '<input type="hidden" name="' . clean($k) . '" value="' . clean($v) . '">';
+    return '<form class="cari" method="GET">' . $h . '<span style="font-weight:600">Periode</span><input type="date" name="dari" value="' . $dari . '" style="width:auto;background:#fff;border:1px solid #cbbab5;padding:9px"> s/d <input type="date" name="sampai" value="' . $sampai . '" style="width:auto;background:#fff;border:1px solid #cbbab5;padding:9px"><button class="btn btn-merah btn-sm">Tampilkan</button></form>';
+}

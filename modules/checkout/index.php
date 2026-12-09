@@ -154,7 +154,7 @@ include __DIR__ . '/../../includes/header.php';
       <label>Metode Pembayaran</label>
       <select name="metode_pembayaran" id="metodePembayaran">
         <option value="online">Pembayaran Online (QRIS &amp; Bank)</option>
-        <option value="transfer_bank">Transfer Bank Manual</option>
+        <!-- <option value="transfer_bank">Transfer Bank Manual</option> -->
         <option value="COD">COD (Bayar di Tempat)</option>
       </select>
       <small id="hintOnline" style="display:block;margin-top:6px;color:#666;">

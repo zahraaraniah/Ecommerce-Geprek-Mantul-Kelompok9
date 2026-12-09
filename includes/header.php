@@ -5,6 +5,8 @@
  * ================================
  */
 require_once __DIR__ . '/../config/config.php';
+require_once __DIR__ . '/../admin/includes/catat_kunjungan.php';
+catat_kunjungan($pdo);
 $cartCount = is_login() ? cart_count($pdo, $_SESSION['pengguna_id']) : 0;
 ?>
 <!DOCTYPE html>

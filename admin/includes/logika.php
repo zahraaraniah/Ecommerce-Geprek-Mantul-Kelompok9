@@ -94,3 +94,71 @@ function set_status_pengiriman($pdo, $pengirimanId, $status, $adminId) {
         return [true, 'Status pengiriman diperbarui.'];
     } catch (Exception $e) { if ($pdo->inTransaction()) $pdo->rollBack(); return [false, $e->getMessage()]; }
 }
+
+if (!function_exists('proses_pengembalian')) {
+  function proses_pengembalian($pdo, $id_pengajuan, $id_admin) {
+    // 1. Cek data pengajuan harus berstatus 'disetujui'
+    $query = $pdo->prepare("SELECT * FROM pengembalian WHERE id = ?");
+    $query->execute([$id_pengajuan]);
+    $pengajuan = $query->fetch();
+
+    if (!$pengajuan || $pengajuan['status'] !== 'disetujui') {
+      return [false, 'Pengajuan harus berstatus Disetujui sebelum diselesaikan.'];
+    }
+    $pdo->beginTransaction();
+    try {
+      // 2. Ambil daftar menu yang dikomplain
+      $query_item = $pdo->prepare("SELECT * FROM detail_pengembalian WHERE pengembalian_id = ?");
+      $query_item->execute([$id_pengajuan]);
+      $daftar_item = $query_item->fetchAll();
+      foreach ($daftar_item as $item) {
+        $jumlah = (int)$item['kuantitas'];
+        // Jika Penukaran Menu: kurangi stok menu pengganti yang dikirim ulang
+        if ($pengajuan['jenis'] === 'penukaran') {
+          $id_produk_pengganti = !empty($item['produk_pengganti_id'])
+            ? (int)$item['produk_pengganti_id']
+            : (int)$item['produk_id'];
+          $pdo->prepare("UPDATE produk SET stok = GREATEST(0, stok - ?) WHERE id = ?")
+              ->execute([$jumlah, $id_produk_pengganti]);
+        }
+        // Jika barang layak jual: kembalikan ke stok (untuk makanan matang selalu 'rusak')
+        if ($item['kondisi'] === 'layak_jual') {
+          $pdo->prepare("UPDATE produk SET stok = stok + ? WHERE id = ?")
+              ->execute([$jumlah, (int)$item['produk_id']]);
+        }
+      }
+      // 3. Catat jurnal otomatis jika Pengembalian Dana
+      $nominal_refund = (float)$pengajuan['nominal_refund'];
+      if ($pengajuan['jenis'] === 'pengembalian' && $nominal_refund > 0) {
+        try {
+          $cek_tabel = $pdo->query("SHOW TABLES LIKE 'jurnal_keuangan'")->fetch();
+          if ($cek_tabel) {
+            $no_jurnal  = 'JT-' . $pengajuan['no_pengembalian'];
+            $keterangan = 'Refund pengembalian ' . $pengajuan['no_pengembalian'];
+
+            $query_jurnal = $pdo->prepare("
+              INSERT INTO jurnal_keuangan (no_jurnal, tanggal, kode_akun, keterangan, debit, kredit) 
+              VALUES (?, CURDATE(), ?, ?, ?, ?)
+            ");
+            $query_jurnal->execute([$no_jurnal, '4102', $keterangan, $nominal_refund, 0]);
+            $query_jurnal->execute([$no_jurnal, '1101', $keterangan, 0, $nominal_refund]);
+          }
+        } catch (Throwable $error_jurnal) {
+          
+        }
+      }
+      // 4. Ubah status pengajuan menjadi 'selesai'
+      $pdo->prepare("UPDATE pengembalian SET status = 'selesai', diproses_oleh = ? WHERE id = ?")
+          ->execute([$id_admin, $id_pengajuan]);
+
+      $pdo->commit();
+      return [true, 'Pengajuan selesai diproses. Stok dan data sistem telah diperbarui.'];
+
+    } catch (Throwable $error) {
+      if ($pdo->inTransaction()) {
+        $pdo->rollBack();
+      }
+      return [false, 'Gagal memproses pengajuan: ' . $error->getMessage()];
+    }
+  }
+}
