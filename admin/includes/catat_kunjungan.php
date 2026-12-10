@@ -39,9 +39,24 @@ function catat_kunjungan($pdo) {
   $pengunjung_hash = hash('sha256', $tanggal . '|' . $ip . '|' . $ua);
   $pengguna_id = $_SESSION['pengguna_id'] ?? $_SESSION['user_id'] ?? $_SESSION['user']['id'] ?? null;
 
+  $nama_halaman = $path;
+  if ($path === '/' || $path === '/index.php') {
+    $nama_halaman = 'Beranda';
+  } elseif (strpos($path, 'katalog/index.php') !== false) {
+    $nama_halaman = 'Katalog Menu';
+  } elseif (strpos($path, 'katalog/detail.php') !== false) {
+    $nama_halaman = 'Detail Produk';
+  } elseif (strpos($path, 'cart/index.php') !== false) {
+    $nama_halaman = 'Keranjang Belanja';
+  } elseif (strpos($path, 'checkout/index.php') !== false) {
+    $nama_halaman = 'Halaman Checkout';
+  } elseif (strpos($path, 'checkout/bayar.php') !== false) {
+    $nama_halaman = 'Pembayaran Midtrans';
+  }
+
   try {
     $stmt = $pdo->prepare("INSERT INTO kunjungan (tanggal, pengunjung_hash, halaman, pengguna_id) VALUES (?, ?, ?, ?)");
-    $stmt->execute([$tanggal, $pengunjung_hash, $path, $pengguna_id]);
+    $stmt->execute([$tanggal, $pengunjung_hash, $nama_halaman, $pengguna_id]);
   } catch (Throwable $e) {
     // Biarkan gagal secara diam-diam agar tidak mengganggu tampilan user
   }
